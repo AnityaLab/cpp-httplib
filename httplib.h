@@ -5692,6 +5692,7 @@ inline void SSEClient::stop() {
 
 inline void SSEClient::run_event_loop() {
   auto reconnect_count = 0;
+  auto has_server_id = false;
 
   for (;;) {
     // Before the check, so that a stop() after it ends the request
@@ -5704,8 +5705,12 @@ inline void SSEClient::run_event_loop() {
       std::lock_guard<std::mutex> lock(headers_mutex_);
       request_headers = headers_;
     }
-    if (!last_event_id_.empty()) {
-      request_headers.emplace("Last-Event-ID", last_event_id_);
+    const auto current_id = last_event_id();
+    if (has_server_id || !current_id.empty()) {
+      request_headers.erase("Last-Event-ID");
+      if (!current_id.empty()) {
+        request_headers.emplace("Last-Event-ID", current_id);
+      }
     }
 
     // Open streaming connection. An event stream has no end, so each event is
@@ -5755,9 +5760,16 @@ inline void SSEClient::run_event_loop() {
     // Event receiving loop
     detail::SSEParser parser(
         last_event_id(), [this](const SSEMessage &msg) { dispatch_event(msg); },
-        [this](const std::string &id) {
-          std::lock_guard<std::mutex> lock(last_event_id_mutex_);
-          last_event_id_ = id;
+        [this, &has_server_id](const std::string &id) {
+          {
+            std::lock_guard<std::mutex> lock(last_event_id_mutex_);
+            last_event_id_ = id;
+          }
+          {
+            std::lock_guard<std::mutex> lock(headers_mutex_);
+            headers_.erase("Last-Event-ID");
+          }
+          has_server_id = true;
         },
         [this](int retry_ms) { reconnect_interval_ms_ = retry_ms; });
     auto event_too_long = false;

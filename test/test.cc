@@ -31411,6 +31411,202 @@ TEST_F(SSEIntegrationTest, EventIdKeptAcrossReconnect) {
   EXPECT_EQ(ids, (std::vector<std::string>{"5", "5"}));
 }
 
+// Test: initial Last-Event-ID is replaced rather than duplicated on reconnect
+TEST_F(SSEIntegrationTest, InitialLastEventIdReplacedOnReconnect) {
+  std::atomic<int> connection_count{0};
+  std::vector<std::vector<std::string>> seen_ids;
+  std::mutex id_mutex;
+
+  server_->Get("/initial-id-replace", [&](const Request &req, Response &res) {
+    auto conn = connection_count.fetch_add(1);
+    std::vector<std::string> ids;
+    auto range = req.headers.equal_range("Last-Event-ID");
+    for (auto it = range.first; it != range.second; ++it) {
+      ids.push_back(it->second);
+    }
+    {
+      std::lock_guard<std::mutex> lock(id_mutex);
+      seen_ids.push_back(std::move(ids));
+    }
+    auto body = conn == 0 ? std::string("id: 101\ndata: first\n\n")
+                          : std::string("id: 102\ndata: second\n\n");
+    res.set_content(body, "text/event-stream");
+  });
+
+  Client client("localhost", get_port());
+  sse::SSEClient sse(client, "/initial-id-replace", {{"Last-Event-ID", "42"}});
+  sse.set_reconnect_interval(100);
+  sse.set_max_reconnect_attempts(2);
+
+  int messages = 0;
+  sse.on_message([&](const sse::SSEMessage &) {
+    if (++messages == 2) { sse.stop(); }
+  });
+  sse.start();
+
+  std::lock_guard<std::mutex> lock(id_mutex);
+  ASSERT_EQ(seen_ids.size(), 2u);
+  EXPECT_EQ(seen_ids[0], (std::vector<std::string>{"42"}));
+  EXPECT_EQ(seen_ids[1], (std::vector<std::string>{"101"}));
+}
+
+// Test: case-insensitive initial Last-Event-ID header is replaced cleanly
+TEST_F(SSEIntegrationTest, InitialLastEventIdCaseInsensitive) {
+  std::atomic<int> connection_count{0};
+  std::vector<std::vector<std::string>> seen_ids;
+  std::mutex id_mutex;
+
+  server_->Get("/initial-id-case", [&](const Request &req, Response &res) {
+    auto conn = connection_count.fetch_add(1);
+    std::vector<std::string> ids;
+    auto range = req.headers.equal_range("Last-Event-ID");
+    for (auto it = range.first; it != range.second; ++it) {
+      ids.push_back(it->second);
+    }
+    {
+      std::lock_guard<std::mutex> lock(id_mutex);
+      seen_ids.push_back(std::move(ids));
+    }
+    auto body = conn == 0 ? std::string("id: 101\ndata: first\n\n")
+                          : std::string("data: second\n\n");
+    res.set_content(body, "text/event-stream");
+  });
+
+  Client client("localhost", get_port());
+  sse::SSEClient sse(client, "/initial-id-case", {{"last-event-id", "42"}});
+  sse.set_reconnect_interval(100);
+  sse.set_max_reconnect_attempts(2);
+
+  int messages = 0;
+  sse.on_message([&](const sse::SSEMessage &) {
+    if (++messages == 2) { sse.stop(); }
+  });
+  sse.start();
+
+  std::lock_guard<std::mutex> lock(id_mutex);
+  ASSERT_EQ(seen_ids.size(), 2u);
+  EXPECT_EQ(seen_ids[0], (std::vector<std::string>{"42"}));
+  EXPECT_EQ(seen_ids[1], (std::vector<std::string>{"101"}));
+}
+
+// Test: reconnect before any event received still sends initial Last-Event-ID
+TEST_F(SSEIntegrationTest, InitialLastEventIdKeptBeforeEvent) {
+  std::atomic<int> connection_count{0};
+  std::vector<std::vector<std::string>> seen_ids;
+  std::mutex id_mutex;
+
+  server_->Get("/initial-id-retry", [&](const Request &req, Response &res) {
+    auto conn = connection_count.fetch_add(1);
+    std::vector<std::string> ids;
+    auto range = req.headers.equal_range("Last-Event-ID");
+    for (auto it = range.first; it != range.second; ++it) {
+      ids.push_back(it->second);
+    }
+    {
+      std::lock_guard<std::mutex> lock(id_mutex);
+      seen_ids.push_back(std::move(ids));
+    }
+    if (conn == 0) {
+      res.status = StatusCode::InternalServerError_500;
+      res.set_content("error", "text/plain");
+      return;
+    }
+    res.set_content("data: ok\n\n", "text/event-stream");
+  });
+
+  Client client("localhost", get_port());
+  sse::SSEClient sse(client, "/initial-id-retry", {{"Last-Event-ID", "42"}});
+  sse.set_reconnect_interval(100);
+  sse.set_max_reconnect_attempts(2);
+
+  sse.on_message([&](const sse::SSEMessage &) { sse.stop(); });
+  sse.start();
+
+  std::lock_guard<std::mutex> lock(id_mutex);
+  ASSERT_EQ(seen_ids.size(), 2u);
+  EXPECT_EQ(seen_ids[0], (std::vector<std::string>{"42"}));
+  EXPECT_EQ(seen_ids[1], (std::vector<std::string>{"42"}));
+}
+
+// Test: empty id field clears an initial Last-Event-ID header on reconnect
+TEST_F(SSEIntegrationTest, InitialLastEventIdClearedByEmptyId) {
+  std::atomic<int> connection_count{0};
+  std::vector<std::vector<std::string>> seen_ids;
+  std::mutex id_mutex;
+
+  server_->Get("/initial-id-clear", [&](const Request &req, Response &res) {
+    auto conn = connection_count.fetch_add(1);
+    std::vector<std::string> ids;
+    auto range = req.headers.equal_range("Last-Event-ID");
+    for (auto it = range.first; it != range.second; ++it) {
+      ids.push_back(it->second);
+    }
+    {
+      std::lock_guard<std::mutex> lock(id_mutex);
+      seen_ids.push_back(std::move(ids));
+    }
+    auto body = conn == 0 ? std::string("id:\ndata: cleared\n\n")
+                          : std::string("data: after\n\n");
+    res.set_content(body, "text/event-stream");
+  });
+
+  Client client("localhost", get_port());
+  sse::SSEClient sse(client, "/initial-id-clear", {{"Last-Event-ID", "42"}});
+  sse.set_reconnect_interval(100);
+  sse.set_max_reconnect_attempts(2);
+
+  int messages = 0;
+  sse.on_message([&](const sse::SSEMessage &) {
+    if (++messages == 2) { sse.stop(); }
+  });
+  sse.start();
+
+  std::lock_guard<std::mutex> lock(id_mutex);
+  ASSERT_EQ(seen_ids.size(), 2u);
+  EXPECT_EQ(seen_ids[0], (std::vector<std::string>{"42"}));
+  EXPECT_TRUE(seen_ids[1].empty());
+  EXPECT_TRUE(sse.last_event_id().empty());
+}
+
+// Test: restarting SSEClient after empty id does not resend initial
+// Last-Event-ID
+TEST_F(SSEIntegrationTest, InitialLastEventIdClearedAcrossRestart) {
+  std::atomic<int> connection_count{0};
+  std::vector<std::vector<std::string>> seen_ids;
+  std::mutex id_mutex;
+
+  server_->Get("/initial-id-restart", [&](const Request &req, Response &res) {
+    auto conn = connection_count.fetch_add(1);
+    std::vector<std::string> ids;
+    auto range = req.headers.equal_range("Last-Event-ID");
+    for (auto it = range.first; it != range.second; ++it) {
+      ids.push_back(it->second);
+    }
+    {
+      std::lock_guard<std::mutex> lock(id_mutex);
+      seen_ids.push_back(std::move(ids));
+    }
+    auto body = conn == 0 ? std::string("id:\ndata: cleared\n\n")
+                          : std::string("data: restarted\n\n");
+    res.set_content(body, "text/event-stream");
+  });
+
+  Client client("localhost", get_port());
+  sse::SSEClient sse(client, "/initial-id-restart", {{"Last-Event-ID", "42"}});
+  sse.set_reconnect_interval(100);
+  sse.set_max_reconnect_attempts(1);
+
+  sse.on_message([&](const sse::SSEMessage &) { sse.stop(); });
+  sse.start();
+  sse.start();
+
+  std::lock_guard<std::mutex> lock(id_mutex);
+  ASSERT_EQ(seen_ids.size(), 2u);
+  EXPECT_EQ(seen_ids[0], (std::vector<std::string>{"42"}));
+  EXPECT_TRUE(seen_ids[1].empty());
+  EXPECT_TRUE(sse.last_event_id().empty());
+}
+
 // Test: set_headers updates headers used on reconnect
 TEST_F(SSEIntegrationTest, SetHeadersUpdatesOnReconnect) {
   std::vector<std::string> received_tokens;
